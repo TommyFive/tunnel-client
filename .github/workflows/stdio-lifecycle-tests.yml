@@ -1,0 +1,34 @@
+name: Stdio lifecycle tests
+
+on:
+  pull_request:
+    paths:
+      - 'pkg/mcpclient/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/stdio-lifecycle-tests.yml'
+  push:
+    paths:
+      - 'pkg/mcpclient/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/stdio-lifecycle-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  stdio-lifecycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+      - name: Check regression test formatting
+        run: test -z "$(gofmt -l pkg/mcpclient/stdio_initialization_test.go)"
+      - name: Run MCP client tests with race detector
+        run: go test -race -count=1 ./pkg/mcpclient
+      - name: Vet MCP client
+        run: go vet ./pkg/mcpclient
