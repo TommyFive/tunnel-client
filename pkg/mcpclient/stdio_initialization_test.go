@@ -294,6 +294,32 @@ func TestStdioInitializationReinitializeRequiresNewNotification(t *testing.T) {
 	initializationRoundTrip(t, transport, base, request, &jsonrpc.Response{ID: request.ID})
 }
 
+// The shim must finish a repeated initialize before the next operational call.
+func TestStdioInitializationShimClosesRepeatedInitializeGap(t *testing.T) {
+	t.Parallel()
+	transport, base := initializationTransport(true)
+	cold := &jsonrpc.Request{ID: initializationID(t, "cold"), Method: "tools/list"}
+	initializationRequireRejected(t, transport, base, cold)
+	initializationReady(t, transport, base, true)
+
+	first := &jsonrpc.Request{ID: initializationID(t, "caller-a"), Method: "tools/list"}
+	initializationRoundTrip(t, transport, base, first, &jsonrpc.Response{ID: first.ID})
+
+	secondID := initializationID(t, "caller-b-initialize")
+	initializationRoundTrip(t, transport, base, &jsonrpc.Request{ID: secondID, Method: "initialize"}, &jsonrpc.Response{ID: secondID})
+
+	overlap := &jsonrpc.Request{ID: initializationID(t, "caller-a-overlap"), Method: "tools/list"}
+	initializationRoundTrip(t, transport, base, overlap, &jsonrpc.Response{ID: overlap.ID})
+	initializationNotify(t, transport, initializedNotificationMethod)
+	after := &jsonrpc.Request{ID: initializationID(t, "caller-a-after"), Method: "tools/list"}
+	initializationRoundTrip(t, transport, base, after, &jsonrpc.Response{ID: after.ID})
+	require.Equal(t, []string{
+		"initialize", initializedNotificationMethod, "tools/list",
+		"initialize", initializedNotificationMethod, "tools/list", "tools/list",
+	}, base.writtenMethods())
+	require.Zero(t, base.closeCalls.Load())
+}
+
 func TestStdioInitializationCanceledUnwrittenInitializePreservesReadyChild(t *testing.T) {
 	t.Parallel()
 	transport, base := initializationTransport(false)
