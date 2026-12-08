@@ -109,6 +109,29 @@ query the Platform UI or prove that a key can poll the target tunnel.
 
 See [`permissions.md`](permissions.md) for role and group setup.
 
+## Legacy stdio requests return HTTP 409 / JSON-RPC -32002
+
+If a legacy stdio caller sees `mcp_initialization_required` even though the
+tunnel and child are live, inspect the MCP handshake rather than restarting
+the daemon. Stdio shares one physical child per channel. A subsequent
+`initialize` resets readiness until the new handshake completes, so a request
+from another logical caller can be rejected in that interval.
+
+For compatible legacy stdio targets, opt in to
+`--mcp.stdio-send-initialized-notification`, set
+`MCP_STDIO_SEND_INITIALIZED_NOTIFICATION=true`, or use the profile YAML field
+`mcp.stdio_send_initialized_notification: true`. The bridge sends the
+notification after a successful forwarded initialize response before
+releasing the serialized lifecycle and suppresses a duplicate caller
+notification. This closes the gap without bypassing the initial handshake
+guard. It does not create independent logical sessions or automatically
+initialize a fresh child in the absence of an initialize request.
+
+After restarting, check `/healthz`, `/readyz` and `/health/mcp`, then perform
+an actual tool call. Do not retry potentially side-effecting tool calls
+solely because of an ambiguous transport failure. A new child still needs
+its own successful initialization.
+
 ## Debug why `/readyz` is failing
 
 For component evidence, read the local
