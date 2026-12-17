@@ -282,11 +282,76 @@ func TestStdioInitializationReadyClearsOnCloseOrFatalIO(t *testing.T) {
 	}
 }
 
-func TestStdioInitializationReinitializeRequiresNewNotification(t *testing.T) {
+// Regression for overlapping legacy handshakes on one shared stdio child: hosts
+// that open a logical MCP session per tool call send initialize and
+// notifications/initialized again while another, already initialized caller's
+// request is in flight. That request must still reach the child instead of
+// being rejected locally with 409 / -32002.
+func TestStdioInitializationReinitializeKeepsReadyChildOpen(t *testing.T) {
+	t.Parallel()
+	for _, shim := range []bool{false, true} {
+		t.Run(fmt.Sprint(shim), func(t *testing.T) {
+			transport, base := initializationTransport(shim)
+			initializationReadyVersion(t, transport, base, shim, initializationProtocolVersion)
+			id := initializationID(t, "second-initialize")
+			initializationRoundTrip(t, transport, base, initializationInitialize(t, id, initializationProtocolVersion), &jsonrpc.Response{ID: id})
+			request := &jsonrpc.Request{ID: initializationID(t, "tool"), Method: "tools/call"}
+			initializationRoundTrip(t, transport, base, request, &jsonrpc.Response{ID: request.ID})
+			if !shim {
+				initializationNotify(t, transport, initializedNotificationMethod)
+			}
+			list := &jsonrpc.Request{ID: initializationID(t, "list-after-second-handshake"), Method: "tools/list"}
+			initializationRoundTrip(t, transport, base, list, &jsonrpc.Response{ID: list.ID})
+			failed := initializationID(t, "failed-reinitialize")
+			initializationRoundTrip(t, transport, base, initializationInitialize(t, failed, initializationProtocolVersion),
+				&jsonrpc.Response{ID: failed, Error: errors.New("already initialized")})
+			next := &jsonrpc.Request{ID: initializationID(t, "tool-after-failed-reinitialize"), Method: "tools/call"}
+			initializationRoundTrip(t, transport, base, next, &jsonrpc.Response{ID: next.ID})
+		})
+	}
+}
+
+// A re-initialize that asks for another protocol version, or none, is not an
+// overlapping handshake of the same lifecycle: it closes the guard until it
+// completes, exactly as before.
+func TestStdioInitializationReinitializeWithOtherVersionRequiresHandshake(t *testing.T) {
+	t.Parallel()
+	for name, version := range map[string]string{"other": "2025-03-26", "missing": ""} {
+		t.Run(name, func(t *testing.T) {
+			transport, base := initializationTransport(false)
+			initializationReadyVersion(t, transport, base, false, initializationProtocolVersion)
+			id := initializationID(t, "second-initialize")
+			initializationRoundTrip(t, transport, base, initializationInitialize(t, id, version), &jsonrpc.Response{ID: id})
+			initializationRequireRejected(t, transport, base, &jsonrpc.Request{ID: initializationID(t, "tool"), Method: "tools/call"})
+			initializationNotify(t, transport, initializedNotificationMethod)
+			request := &jsonrpc.Request{ID: initializationID(t, "after-handshake"), Method: "tools/call"}
+			initializationRoundTrip(t, transport, base, request, &jsonrpc.Response{ID: request.ID})
+		})
+	}
+}
+
+// An overlapping handshake does not carry readiness across a child reset:
+// after close or fatal I/O the next child must complete its own handshake.
+func TestStdioInitializationReinitializeThenChildResetRequiresHandshake(t *testing.T) {
 	t.Parallel()
 	transport, base := initializationTransport(false)
-	initializationReady(t, transport, base, false)
+	initializationReadyVersion(t, transport, base, false, initializationProtocolVersion)
 	id := initializationID(t, "second-initialize")
+	initializationRoundTrip(t, transport, base, initializationInitialize(t, id, initializationProtocolVersion), &jsonrpc.Response{ID: id})
+	conn, err := transport.Connect(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	initializationRequireRejected(t, transport, base, &jsonrpc.Request{ID: initializationID(t, "after-reset"), Method: "tools/call"})
+	initializationReadyVersion(t, transport, base, false, initializationProtocolVersion)
+	request := &jsonrpc.Request{ID: initializationID(t, "after-new-handshake"), Method: "tools/call"}
+	initializationRoundTrip(t, transport, base, request, &jsonrpc.Response{ID: request.ID})
+}
+
+// The guard still protects a child that never completed a handshake.
+func TestStdioInitializationFirstHandshakeStillGatesOperationalRequests(t *testing.T) {
+	t.Parallel()
+	transport, base := initializationTransport(false)
+	id := initializationID(t, "initialize")
 	initializationRoundTrip(t, transport, base, &jsonrpc.Request{ID: id, Method: "initialize"}, &jsonrpc.Response{ID: id})
 	request := &jsonrpc.Request{ID: initializationID(t, "tool"), Method: "tools/call"}
 	initializationRequireRejected(t, transport, base, request)
@@ -473,6 +538,28 @@ func initializationReady(t *testing.T, transport ForwardingTransport, base *stub
 	t.Helper()
 	id := initializationID(t, "initialize")
 	initializationRoundTrip(t, transport, base, &jsonrpc.Request{ID: id, Method: "initialize"}, &jsonrpc.Response{ID: id})
+	if !shim {
+		initializationNotify(t, transport, initializedNotificationMethod)
+	}
+}
+
+const initializationProtocolVersion = "2025-06-18"
+
+func initializationInitialize(t *testing.T, id jsonrpc.ID, version string) *jsonrpc.Request {
+	t.Helper()
+	params := map[string]any{"capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "test", "version": "1"}}
+	if version != "" {
+		params["protocolVersion"] = version
+	}
+	raw, err := json.Marshal(params)
+	require.NoError(t, err)
+	return &jsonrpc.Request{ID: id, Method: "initialize", Params: raw}
+}
+
+func initializationReadyVersion(t *testing.T, transport ForwardingTransport, base *stubSerializedForwardingConnection, shim bool, version string) {
+	t.Helper()
+	id := initializationID(t, "initialize")
+	initializationRoundTrip(t, transport, base, initializationInitialize(t, id, version), &jsonrpc.Response{ID: id})
 	if !shim {
 		initializationNotify(t, transport, initializedNotificationMethod)
 	}

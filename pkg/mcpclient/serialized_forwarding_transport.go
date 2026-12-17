@@ -135,6 +135,11 @@ type serializedForwardingTransport struct {
 	requireInitialization bool
 	initializeSucceeded   bool
 	initializationReady   bool
+	// Protocol version of the handshake in progress and of the handshake that
+	// made the child ready. A re-initialize only keeps a ready child open when
+	// it asks for the same version.
+	pendingProtocolVersion string
+	readyProtocolVersion   string
 }
 
 const maxRetiredResponseIDs = 1024
@@ -206,6 +211,8 @@ func (t *serializedForwardingTransport) transitionGeneration(generation uint64, 
 	t.initializedNotification = false
 	t.initializeSucceeded = false
 	t.initializationReady = false
+	t.pendingProtocolVersion = ""
+	t.readyProtocolVersion = ""
 	t.initializedMu.Unlock()
 }
 
@@ -431,9 +438,14 @@ func (c *serializedForwardingConnection) Write(
 		if method == "initialize" {
 			// Publish the new handshake before a concurrent reader can observe
 			// its response, but preserve readiness if cancellation prevented writing.
+			// A child that already completed a handshake stays ready when the
+			// new handshake asks for the same protocol version: hosts that open
+			// one logical session per tool call re-initialize the shared child
+			// while another caller's operational request is in flight.
+			version := initializeProtocolVersion(msg)
 			c.withCurrentGeneration(func(t *serializedForwardingTransport) {
 				t.resetInitializedNotification()
-				t.resetInitialization()
+				t.beginInitialization(version)
 			})
 		} else if !expectResponse && method == initializedNotificationMethod {
 			c.withCurrentGeneration(func(t *serializedForwardingTransport) { t.markInitializationReady() })
@@ -751,7 +763,46 @@ func (t *serializedForwardingTransport) markInitializationReady() {
 	}
 	t.initializedMu.Lock()
 	t.initializationReady = t.initializeSucceeded
+	if t.initializationReady {
+		t.readyProtocolVersion = t.pendingProtocolVersion
+	}
 	t.initializedMu.Unlock()
+}
+
+// beginInitialization records a caller handshake on the current child. A child
+// that already completed a handshake in this physical generation stays ready
+// when the new handshake requests the same, non-empty protocol version. Any
+// other handshake closes the guard until it completes, as before. Child
+// replacement, fatal I/O and close still reset readiness through
+// resetInitialization and transitionGeneration.
+func (t *serializedForwardingTransport) beginInitialization(protocolVersion string) {
+	if t == nil || !t.requireInitialization {
+		return
+	}
+	t.initializedMu.Lock()
+	keepReady := t.initializationReady && protocolVersion != "" && protocolVersion == t.readyProtocolVersion
+	if !keepReady {
+		t.initializeSucceeded = false
+		t.initializationReady = false
+	}
+	t.pendingProtocolVersion = protocolVersion
+	t.initializedMu.Unlock()
+}
+
+// initializeProtocolVersion returns params.protocolVersion of a legacy
+// initialize request, or "" when it is missing or malformed.
+func initializeProtocolVersion(msg jsonrpc.Message) string {
+	request, ok := msg.(*jsonrpc.Request)
+	if !ok || request == nil || len(request.Params) == 0 {
+		return ""
+	}
+	var params struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if json.Unmarshal(request.Params, &params) != nil {
+		return ""
+	}
+	return params.ProtocolVersion
 }
 
 func (t *serializedForwardingTransport) resetInitialization() {
@@ -761,6 +812,8 @@ func (t *serializedForwardingTransport) resetInitialization() {
 	t.initializedMu.Lock()
 	t.initializeSucceeded = false
 	t.initializationReady = false
+	t.pendingProtocolVersion = ""
+	t.readyProtocolVersion = ""
 	t.initializedMu.Unlock()
 }
 
