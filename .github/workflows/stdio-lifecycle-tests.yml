@@ -1,0 +1,29 @@
+name: Stdio readiness checks
+on:
+  push:
+    branches: [ci/stdio-readiness-opt-in]
+permissions:
+  contents: read
+jobs:
+  stdio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check formatting, dependencies and build
+        run: |
+          test -z "$(gofmt -l pkg/mcpclient/serialized_forwarding_transport*.go pkg/mcpclient/stdio_initialization_test.go e2e/stdio_tool_e2e_call_test.go pkg/runtimeconfig/{config,file_config,shared_config_test}.go pkg/config/{config,adapter_test}.go pkg/dispatcher/fxmodule.go)"
+          go mod download
+          go mod verify
+          go build -mod=readonly -o "$RUNNER_TEMP/client" ./cmd/client
+      - name: Vet and run configuration, transport and lifecycle tests
+        run: |
+          go vet ./pkg/{config,runtimeconfig,dispatcher,mcpclient} ./e2e
+          go test -race -count=1 ./pkg/{config,runtimeconfig,dispatcher,mcpclient}
+          go test -race -count=1 ./e2e -run Stdio
